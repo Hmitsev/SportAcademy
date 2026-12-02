@@ -15,6 +15,7 @@ import psycopg2
 from psycopg2.extras import RealDictCursor
 from psycopg2.pool import ThreadedConnectionPool
 import streamlit as st
+import streamlit.components.v1 as components
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 from pywebpush import webpush, WebPushException
 
@@ -1326,49 +1327,95 @@ def session_token_hash(token):
 
 
 def create_login_session(user_id):
-    token = secrets.token_urlsafe(32)
-    execute(
-        "INSERT INTO login_sessions(academy_id,user_id,token_hash,last_seen) VALUES(%s,%s,%s,NOW())",
-        (ACADEMY_ID, user_id, session_token_hash(token)),
-    )
-    st.session_state.user_id = user_id
-    st.session_state.login_token = token
-    st.query_params["session"] = token
+    token=secrets.token_urlsafe(32)
+    execute("INSERT INTO login_sessions(academy_id,user_id,token_hash,last_seen) VALUES(%s,%s,%s,NOW())",
+            (ACADEMY_ID,user_id,session_token_hash(token)))
+    st.session_state.user_id=user_id
+    st.session_state.login_token=token
 
 
-def current_user():
-    uid = st.session_state.get("user_id")
-    token = st.session_state.get("login_token") or st.query_params.get("session")
-    if not token:
-        return fetchone("SELECT * FROM users WHERE id=%s AND academy_id=%s", (uid, ACADEMY_ID)) if uid else None
-
-    session = fetchone(
-        """SELECT ls.user_id,u.* FROM login_sessions ls
-           JOIN users u ON u.id=ls.user_id
-           WHERE ls.academy_id=%s AND ls.token_hash=%s
-             AND ls.last_seen >= NOW() - INTERVAL '7 days'
-             AND u.active AND u.account_status='approved'""",
-        (ACADEMY_ID, session_token_hash(token)),
-    )
-    if not session:
-        try:
-            execute("DELETE FROM login_sessions WHERE token_hash=%s", (session_token_hash(token),))
-        except (psycopg2.OperationalError, psycopg2.InterfaceError):
-            pass
-        st.session_state.pop("user_id", None)
-        st.session_state.pop("login_token", None)
-        st.query_params.pop("session", None)
+def current_user(token=None):
+    token=token or st.session_state.get("login_token")
+    if not isinstance(token,str) or not 30<=len(token)<=200:
         return None
-
-    now_ts=datetime.now().timestamp()
-    if now_ts-float(st.session_state.get("session_touch_ts",0)) > 300:
-        execute("UPDATE login_sessions SET last_seen=NOW() WHERE token_hash=%s", (session_token_hash(token),))
-        st.session_state.session_touch_ts=now_ts
-    st.session_state.user_id = session["id"]
-    st.session_state.login_token = token
-    if st.query_params.get("session") != token:
-        st.query_params["session"] = token
+    session=fetchone("""SELECT u.* FROM login_sessions ls JOIN users u ON u.id=ls.user_id
+        WHERE ls.academy_id=%s AND u.academy_id=%s AND ls.token_hash=%s
+          AND ls.last_seen>=NOW()-INTERVAL '30 days'
+          AND u.active AND u.account_status='approved'""",
+        (ACADEMY_ID,ACADEMY_ID,session_token_hash(token)))
+    if not session:
+        st.session_state.pop("user_id",None)
+        st.session_state.pop("login_token",None)
+        return None
+    now=time.time()
+    if now-float(st.session_state.get("session_touch_ts",0))>300:
+        execute("UPDATE login_sessions SET last_seen=NOW() WHERE academy_id=%s AND token_hash=%s",
+                (ACADEMY_ID,session_token_hash(token)))
+        st.session_state.session_touch_ts=now
+    st.session_state.user_id=session["id"]
+    st.session_state.login_token=token
     return session
+
+
+def _academy_browser_component():
+    root=Path("/tmp/dyulgerov_persistent_auth_v1")
+    root.mkdir(parents=True,exist_ok=True)
+    (root/"index.html").write_text("""<!doctype html><html><head><meta charset="utf-8"></head>
+<body style="margin:0;background:transparent"><script>
+const KEY='dyulgerov_academy_remembered_login_v1';
+function send(value){window.parent.postMessage({isStreamlitMessage:true,type:'streamlit:setComponentValue',value},'*')}
+window.addEventListener('message',e=>{
+ if(!e.data||e.data.type!=='streamlit:render')return;
+ const args=e.data.args||{};
+ try{
+  if(args.action==='clear'){
+   localStorage.removeItem(KEY);send({status:'cleared'});
+  }else{
+   if(typeof args.token==='string'&&args.token.length>=30)localStorage.setItem(KEY,args.token);
+   send({status:'ready',token:localStorage.getItem(KEY)||null});
+  }
+ }catch(error){send({status:'unavailable'});}
+ window.parent.postMessage({isStreamlitMessage:true,type:'streamlit:setFrameHeight',height:0},'*');
+});
+window.parent.postMessage({isStreamlitMessage:true,type:'streamlit:componentReady',apiVersion:1},'*');
+</script></body></html>""",encoding="utf-8")
+    return components.declare_component("dyulgerov_persistent_auth_v1",path=str(root))
+
+_ACADEMY_BROWSER_AUTH=_academy_browser_component()
+
+
+def _academy_logout_finish():
+    token=st.session_state.get("login_token")
+    if token:
+        execute("DELETE FROM login_sessions WHERE academy_id=%s AND token_hash=%s",
+                (ACADEMY_ID,session_token_hash(token)))
+    st.session_state.clear()
+
+
+def _academy_auth_state():
+    # Old URL-based tokens are removed, never used to authenticate.
+    if 'session' in st.query_params:
+        st.query_params.pop('session',None)
+    action='clear' if st.session_state.get('academy_logout_pending') else 'read'
+    result=_ACADEMY_BROWSER_AUTH(action=action,
+        token=st.session_state.get('login_token') if action=='read' else None,
+        key='academy_persistent_auth',default={'status':'loading'})
+    if action=='clear':
+        if isinstance(result,dict) and result.get('status') in ('cleared','unavailable'):
+            _academy_logout_finish()
+            st.rerun()
+        st.info('Излизане от профила...')
+        st.stop()
+    if not isinstance(result,dict) or result.get('status')=='loading':
+        st.info('Възстановяване на входа...')
+        st.stop()
+    browser_token=result.get('token') if result.get('status')=='ready' else None
+    user=current_user(browser_token)
+    if not user and browser_token:
+        # Clear a revoked/expired browser token before allowing another login.
+        st.session_state['academy_logout_pending']=True
+        st.rerun()
+    return user
 
 def browser_push_ready():
     return bool(VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY and VAPID_SUBJECT)
@@ -3343,7 +3390,7 @@ def parent_panel(user):
             elif current_password == new_password:
                 st.error("Новата парола трябва да е различна от текущата.")
             else:
-                current_token = st.session_state.get("login_token") or st.query_params.get("session")
+                current_token = st.session_state.get("login_token")
                 with db() as conn, conn.cursor() as cur:
                     cur.execute(
                         "UPDATE users SET password_hash=%s WHERE id=%s AND academy_id=%s AND role='parent'",
@@ -3353,9 +3400,7 @@ def parent_panel(user):
                         "DELETE FROM login_sessions WHERE academy_id=%s AND user_id=%s",
                         (ACADEMY_ID, user["id"]),
                     )
-                st.session_state.clear()
-                st.query_params.clear()
-                st.success("Паролата е сменена успешно. Влезте отново с новата парола.")
+                st.session_state['academy_logout_pending']=True
                 st.rerun()
         st.divider()
         st.subheader("Добавяне на дете")
@@ -4683,11 +4728,7 @@ def coach_panel(user):
 
 def logout_button():
     if st.sidebar.button("Изход",use_container_width=True):
-        token = st.session_state.get("login_token") or st.query_params.get("session")
-        if token:
-            execute("DELETE FROM login_sessions WHERE token_hash=%s", (session_token_hash(token),))
-        st.session_state.clear()
-        st.query_params.clear()
+        st.session_state['academy_logout_pending']=True
         st.rerun()
 
 PUSH_COMPONENT = st.components.v2.component(
@@ -4791,7 +4832,7 @@ def render_push_opt_in(user):
         pass
 
 def render_app():
-    user = current_user()
+    user = _academy_auth_state()
 
     if not user:
         public_home()
