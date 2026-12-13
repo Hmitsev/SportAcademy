@@ -1295,6 +1295,14 @@ def apply_style():
             margin-top: 18px !important;
         }}
         @media (max-width: 768px) {{
+              div[data-testid="stRadio"] div[role="radiogroup"] {{display:flex!important;flex-wrap:wrap!important;gap:6px!important;align-items:stretch!important;}}
+              div[data-testid="stRadio"] div[role="radiogroup"] > label {{flex:0 1 auto!important;max-width:100%!important;padding:6px 9px!important;margin:0!important;border:1px solid rgba(214,183,101,.5);border-radius:9px;background:rgba(10,10,10,.75);font-size:.78rem!important;}}
+              div[data-testid="stRadio"] div[role="radiogroup"] > label p {{font-size:.78rem!important;line-height:1.2!important;}}
+              div[data-testid="stHorizontalBlock"] {{gap:8px!important;}}
+              div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"] {{min-width:0!important;}}
+              div[data-testid="stHorizontalBlock"] input {{min-width:0!important;}}
+              div[data-testid="stHorizontalBlock"] button {{padding-left:7px!important;padding-right:7px!important;white-space:normal!important;line-height:1.15!important;}}
+
             /* Компактно меню за родителския профил на телефон */
             .st-key-parent_nav {{margin-top:22px !important;max-width:100% !important;}}
             .st-key-parent_nav div[data-testid="stHorizontalBlock"] {{display:flex !important;flex-direction:row !important;flex-wrap:nowrap !important;gap:7px !important;margin-bottom:7px !important;}}
@@ -3485,13 +3493,13 @@ def multi_date_event_form(form_key, teams, user_id, fixed_team_id=None, event_mo
 
         st.markdown("### 1. Избери тренировъчните дни")
         weekday_options = {
-            "Понеделник": 0,
-            "Вторник": 1,
-            "Сряда": 2,
-            "Четвъртък": 3,
-            "Петък": 4,
-            "Събота": 5,
-            "Неделя": 6,
+            "ПН": 0,
+            "ВТ": 1,
+            "СР": 2,
+            "ЧТ": 3,
+            "ПТ": 4,
+            "СБ": 5,
+            "НД": 6,
         }
         selected_days = st.multiselect(
             "Дни от седмицата",
@@ -3790,7 +3798,7 @@ def specialist_statistics_panel(user,team):
     all_team_ids=[t["id"] for t in specialist_teams(user["id"])]
     export_data=specialist_statistics_excel(user["id"],all_team_ids)
     if export_data:st.download_button("📥 Excel: статистика, дати и коментари",export_data,"specialist_player_statistics.xlsx","application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",use_container_width=True)
-BG_DAY_INITIALS = {0:"П",1:"В",2:"С",3:"Ч",4:"П",5:"С",6:"Н"}
+BG_DAY_INITIALS = {0:"ПН",1:"ВТ",2:"СР",3:"ЧТ",4:"ПТ",5:"СБ",6:"НД"}
 def training_datetime_html(dt,large=False):
     size = "2rem" if large else "1rem"
     return (f'<div style="font-size:{size};font-weight:900;line-height:1.25">'
@@ -3950,6 +3958,12 @@ def admin_specialist_manager(admin_user):
                 if send and subject.strip() and body.strip():
                     execute("INSERT INTO specialist_messages(academy_id,specialist_user_id,sender_user_id,subject,body) VALUES(%s,%s,%s,%s,%s)",(ACADEMY_ID,sp["user_id"],admin_user["id"],subject.strip(),body.strip()));create_notification(sp["user_id"],"specialist_message",subject.strip(),body.strip());set_flash("✅ Съобщението е изпратено.");st.rerun()
 
+def teams_with_assigned_coach():
+      return fetchall("""SELECT DISTINCT t.* FROM teams t
+          JOIN coach_teams ct ON ct.team_id=t.id AND ct.academy_id=t.academy_id
+          JOIN coaches c ON c.id=ct.coach_id AND c.academy_id=t.academy_id
+          WHERE t.academy_id=%s AND t.active AND c.active
+          ORDER BY t.birth_year,t.name""",(ACADEMY_ID,))
 def admin_dyulgerov_panel(user):
     owner_profile=fetchone("SELECT profile_image,profile_image_mime FROM users WHERE academy_id=%s AND id=%s",(ACADEMY_ID,user["id"])) or {}
     title_col,photo_col=st.columns([5,1])
@@ -4051,7 +4065,7 @@ def admin_panel(user):
             st.session_state.admin_show_match_results=not st.session_state.admin_show_match_results
             st.rerun()
         if st.session_state.admin_show_match_results:
-            admin_teams=fetchall("SELECT * FROM teams WHERE academy_id=%s AND active ORDER BY birth_year",(ACADEMY_ID,))
+            admin_teams=teams_with_assigned_coach()
             if admin_teams:
                 admin_team_map={t["name"]:t for t in admin_teams}
                 admin_team_name=st.selectbox("Избери набор за резултати",list(admin_team_map),key="admin_results_team")
