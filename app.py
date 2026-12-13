@@ -1574,21 +1574,20 @@ def public_home():
     video_url = academy().get("parent_help_video_url")
     anthem_video_url = academy().get("lions_anthem_video_url")
 
-    motto_col, anthem_col = st.columns([2.3, 1.2], vertical_alignment="center")
-    with motto_col:
-        st.caption("Където успехът е танц на таланта")
+    st.caption("Където успехът е танц на таланта")
+    help_col, anthem_col = st.columns(2, gap="medium")
+    with help_col:
+        with st.expander("▶️ Как се използва приложението", expanded=False):
+            st.caption("Кратко видео за родителския профил.")
+            if video_url: st.video(video_url)
+            else: st.info("Видео инструкцията все още не е добавена.")
     with anthem_col:
         with st.expander("🦁 Химнът на лъвовете 🎶", expanded=False):
             st.caption("Официалният химн на Dyulgerov Academy.")
             if anthem_video_url: st.video(normalize_video_url(anthem_video_url))
             else: st.info("Химнът все още не е добавен.")
 
-    help_col, _ = st.columns([1.2, 2.8])
-    with help_col:
-        with st.expander("▶️ Как се използва приложението", expanded=False):
-            st.caption("Кратко видео за родителския профил.")
-            if video_url: st.video(video_url)
-            else: st.info("Видео инструкцията все още не е добавена.")
+
 
 def parent_information(user=None):
     st.subheader("ℹ️ Информационен архив")
