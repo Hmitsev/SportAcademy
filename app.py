@@ -1590,7 +1590,7 @@ def public_home():
     else:
         st.info("Видео инструкцията все още не е добавена.")
     if anthem_link:
-        st.link_button("Химнът на лъвовете | СЛУШАй ", anthem_link, use_container_width=True)
+        st.link_button("Химнът на лъвовете | ▶️ СЛУШАЙ ", anthem_link, use_container_width=True)
     else:
         st.info("Химнът все още не е добавен.")
 
