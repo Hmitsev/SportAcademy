@@ -4,3 +4,4 @@ pandas
 openpyxl
 # Add these lines to the existing requirements.txt
 pywebpush==2.5.0
+Pillow
