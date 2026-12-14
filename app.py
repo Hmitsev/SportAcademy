@@ -1573,20 +1573,26 @@ def public_home():
     hero()
     video_url = academy().get("parent_help_video_url")
     anthem_video_url = academy().get("lions_anthem_video_url")
-
     st.caption("Където успехът е танц на таланта")
-    help_col, anthem_col = st.columns(2, gap="medium")
-    with help_col:
-        with st.expander("▶️ Как се използва приложението", expanded=False):
-            st.caption("Кратко видео за родителския профил.")
-            if video_url: st.video(video_url)
-            else: st.info("Видео инструкцията все още не е добавена.")
-    with anthem_col:
-        with st.expander("🦁 Химнът на лъвовете 🎶", expanded=False):
-            st.caption("Официалният химн на Dyulgerov Academy.")
-            if anthem_video_url: st.video(normalize_video_url(anthem_video_url))
-            else: st.info("Химнът все още не е добавен.")
 
+    # Full-width direct links instead of small embedded YouTube players.
+    from urllib.parse import urlparse
+
+    def valid_video_link(url):
+        url = normalize_video_url(url)
+        parsed = urlparse(url)
+        return url if parsed.scheme in ("https", "http") and parsed.netloc else None
+
+    help_link = valid_video_link(video_url)
+    anthem_link = valid_video_link(anthem_video_url)
+    if help_link:
+        st.link_button("Как се използва приложението | Гледай видеото", help_link, use_container_width=True)
+    else:
+        st.info("Видео инструкцията все още не е добавена.")
+    if anthem_link:
+        st.link_button("Химнът на лъвовете | Гледай видеото", anthem_link, use_container_width=True)
+    else:
+        st.info("Химнът все още не е добавен.")
 
 
 def parent_information(user=None):
