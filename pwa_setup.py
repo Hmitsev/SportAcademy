@@ -6,7 +6,7 @@ import streamlit
 from PIL import Image, ImageOps, ImageDraw
 
 ROOT = Path(__file__).resolve().parent
-STATIC = ROOT / ".streamlit" / "static"
+STATIC = ROOT / "static"
 STATIC.mkdir(parents=True, exist_ok=True)
 
 # Find an existing image for the application icon.
