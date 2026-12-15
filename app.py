@@ -1586,7 +1586,7 @@ def public_home():
     help_link = valid_video_link(video_url)
     anthem_link = valid_video_link(anthem_video_url)
     if help_link:
-        st.link_button("Как се използва приложението | Гледай видеото", help_link, use_container_width=True)
+        st.link_button("Как се използва приложението |▶️ Гледай видеото", help_link, use_container_width=True)
     else:
         st.info("Видео инструкцията все още не е добавена.")
     if anthem_link:
