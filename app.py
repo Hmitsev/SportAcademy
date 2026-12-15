@@ -4245,6 +4245,42 @@ def admin_panel(user):
                 else:
                     execute("UPDATE users SET role=%s,active=%s WHERE id=%s AND academy_id=%s", (role, active, account["id"], ACADEMY_ID)); st.rerun()
 
+            st.markdown("#### ✉️ Имейл за вход")
+            st.caption("Променя се имейлът на избрания профил, без да се променят ролята, паролата или данните му.")
+            with st.form(f"change_login_email_{account['id']}"):
+                new_login_email = st.text_input("Нов имейл за вход", value=account["email"], key=f"login_email_{account['id']}").strip().lower()
+                confirm_login_email = st.text_input("Повтори новия имейл", key=f"confirm_login_email_{account['id']}").strip().lower()
+                save_login_email = st.form_submit_button("✉️ Запази имейла за вход", use_container_width=True)
+            if save_login_email:
+                import re
+                if not re.fullmatch(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+", new_login_email):
+                    st.error("Въведи валиден имейл адрес.")
+                elif new_login_email != confirm_login_email:
+                    st.error("Двата имейл адреса не съвпадат.")
+                elif new_login_email == (account["email"] or "").strip().lower():
+                    st.info("Това вече е текущият имейл за вход.")
+                else:
+                    try:
+                        changed = False
+                        with db() as conn, conn.cursor() as cur:
+                            cur.execute("SELECT id FROM users WHERE academy_id=%s AND lower(email)=lower(%s) AND id<>%s", (ACADEMY_ID, new_login_email, account["id"]))
+                            if cur.fetchone():
+                                st.error("Този имейл вече се използва от друг профил.")
+                            else:
+                                cur.execute("UPDATE users SET email=%s WHERE academy_id=%s AND id=%s AND lower(email)=lower(%s) RETURNING id", (new_login_email, ACADEMY_ID, account["id"], account["email"]))
+                                changed = cur.fetchone() is not None
+                                if changed:
+                                    cur.execute("DELETE FROM login_sessions WHERE academy_id=%s AND user_id=%s", (ACADEMY_ID, account["id"]))
+                        if changed:
+                            if account["id"] == user["id"]:
+                                st.session_state['academy_logout_pending'] = True
+                            set_flash("✅ Имейлът за вход е обновен. Влизането вече е с новия адрес; предишните сесии са прекратени.")
+                            st.rerun()
+                        else:
+                            st.warning("Профилът е променен междувременно. Презареди страницата.")
+                    except psycopg2.errors.UniqueViolation:
+                        st.error("Този имейл вече се използва от друг профил.")
+
             st.markdown("#### 🔑 Смяна на парола")
             new_password = st.text_input(
                 "Нова парола",
