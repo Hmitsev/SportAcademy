@@ -4417,18 +4417,142 @@ def admin_panel(user):
 
         fee_page=st.session_state.admin_fee_page
         if fee_page == "Начисляване":
-            teams = fetchall("SELECT * FROM teams WHERE academy_id=%s AND active ORDER BY birth_year", (ACADEMY_ID,)); tmap = {t["name"]: t for t in teams}; team_name = st.selectbox("Набор", list(tmap)); team = tmap[team_name]
-            default = fetchone("SELECT amount FROM fee_templates WHERE academy_id=%s AND team_id=%s", (ACADEMY_ID,team["id"])); amount = st.number_input("Стандартна сума €",0.0,1000.0,float(default["amount"] if default else 35),.01); month = st.selectbox("Месец",range(1,13),index=date.today().month-1); year = st.number_input("Година",2024,2045,date.today().year)
-            players = fetchall("SELECT * FROM players WHERE academy_id=%s AND team_id=%s AND approval_status='approved' ORDER BY first_name", (ACADEMY_ID,team["id"])); selected = {}
-            for player in players:
-                c1,c2,c3=st.columns([1,4,2]); use=c1.checkbox("",True,key=f"fu{player['id']}"); c2.write(f"{player['first_name']} {player['last_name']}"); custom=c3.number_input("Индивидуална",0.0,1000.0,float(amount),.01,key=f"fa{player['id']}"); selected[player["id"]]=(use,custom)
-            reason=st.text_input("Основание за индивидуални корекции",placeholder="Отстъпка за второ/трето дете или форсмажор")
-            if st.button("Начисли на маркираните деца",type="primary",use_container_width=True):
-                execute("INSERT INTO fee_templates(academy_id,team_id,amount) VALUES(%s,%s,%s) ON CONFLICT(academy_id,team_id) DO UPDATE SET amount=EXCLUDED.amount",(ACADEMY_ID,team["id"],amount))
-                for pid,(use,custom) in selected.items():
-                    if use: execute("""INSERT INTO player_fees(academy_id,player_id,team_id,fee_year,fee_month,standard_amount,final_amount,adjustment_reason,custom_status,due_date)
-                        VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(player_id,fee_year,fee_month) DO UPDATE SET standard_amount=EXCLUDED.standard_amount,final_amount=EXCLUDED.final_amount,adjustment_reason=EXCLUDED.adjustment_reason,custom_status=EXCLUDED.custom_status""",(ACADEMY_ID,pid,team["id"],int(year),month,amount,custom,reason.strip() or None,"force_majeure" if custom!=amount else None,date(int(year),month,28)))
-                set_flash("✅ Таксите са начислени на маркираните деца."); st.rerun()
+            # Only teams with an assigned active coach are eligible.
+            teams = teams_with_assigned_coach()
+            if not teams:
+                st.info("Няма активни набори със зачислен треньор.")
+            else:
+                # Persistent per-player exceptions; standard fees remain dynamic.
+                execute("""CREATE TABLE IF NOT EXISTS player_fee_preferences (
+                    academy_id BIGINT NOT NULL REFERENCES academies(id) ON DELETE CASCADE,
+                    player_id BIGINT NOT NULL REFERENCES players(id) ON DELETE CASCADE,
+                    custom_amount NUMERIC(12,2) CHECK(custom_amount >= 0),
+                    reason TEXT,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    PRIMARY KEY(academy_id,player_id))""")
+                # One-time import of the latest historical per-player fee, if it was
+                # an individual adjustment. Never overwrite newer saved preferences.
+                with db() as conn, conn.cursor() as cur:
+                    migration = "finance_player_fee_preferences_seed_v1"
+                    cur.execute("CREATE TABLE IF NOT EXISTS app_migrations(migration_key TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW())")
+                    cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (migration,))
+                    cur.execute("SELECT 1 FROM app_migrations WHERE migration_key=%s", (migration,))
+                    if not cur.fetchone():
+                        cur.execute("""INSERT INTO player_fee_preferences(academy_id,player_id,custom_amount,reason)
+                            SELECT academy_id,player_id,final_amount,COALESCE(adjustment_reason,'Индивидуална корекция')
+                            FROM (SELECT pf.*,ROW_NUMBER() OVER(PARTITION BY pf.academy_id,pf.player_id
+                                ORDER BY pf.fee_year DESC,pf.fee_month DESC,pf.id DESC) rn
+                                FROM player_fees pf WHERE pf.academy_id=%s) last_fee
+                            WHERE rn=1 AND final_amount<>standard_amount
+                            ON CONFLICT(academy_id,player_id) DO NOTHING""", (ACADEMY_ID,))
+                        cur.execute("INSERT INTO app_migrations(migration_key) VALUES(%s)", (migration,))
+                tmap = {t["name"]: t for t in teams}
+                all_teams = st.checkbox("☑️ Маркирай всички набори", key="finance_all_teams")
+                team = None
+                if not all_teams:
+                    team_name = st.selectbox("Набор", list(tmap), key="finance_single_team")
+                    team = tmap[team_name]
+                else:
+                    st.success(f"Избрани са всички {len(teams)} актуални набора със зачислен треньор.")
+                period_col1, period_col2 = st.columns(2)
+                month = period_col1.selectbox("Месец", range(1,13), index=date.today().month-1, key="finance_charge_month")
+                year = int(period_col2.number_input("Година", 2024, 2045, date.today().year, key="finance_charge_year"))
+                template_rows = fetchall("SELECT team_id,amount FROM fee_templates WHERE academy_id=%s", (ACADEMY_ID,))
+                templates = {r["team_id"]: Decimal(r["amount"]) for r in template_rows}
+                selected = {}
+                if all_teams:
+                    st.caption("Всеки набор използва собствената си стандартна такса. Запазените индивидуални отстъпки се прилагат автоматично.")
+                    for t in teams:
+                        standard = templates.get(t["id"], Decimal("35.00"))
+                        count = fetchone("SELECT COUNT(*) c FROM players WHERE academy_id=%s AND team_id=%s AND active AND approval_status='approved'", (ACADEMY_ID,t["id"]))["c"]
+                        st.write(f"• {t['name']} · {count} деца · стандартна такса {standard:.2f} €")
+                    target_teams = teams
+                else:
+                    target_teams = [team]
+                    default_amount = templates.get(team["id"], Decimal("35.00"))
+                    amount = st.number_input("Стандартна сума €", min_value=0.0, max_value=1000.0, value=float(default_amount), step=0.01, key=f"finance_standard_{team['id']}")
+                    standard = Decimal(str(amount)).quantize(Decimal("0.01"))
+                    players = fetchall("""SELECT p.id,p.first_name,p.last_name,fp.custom_amount,fp.reason,
+                        pf.final_amount AS period_amount,pf.status AS period_status
+                        FROM players p
+                        LEFT JOIN player_fee_preferences fp ON fp.academy_id=p.academy_id AND fp.player_id=p.id
+                        LEFT JOIN player_fees pf ON pf.academy_id=p.academy_id AND pf.player_id=p.id AND pf.fee_year=%s AND pf.fee_month=%s
+                        WHERE p.academy_id=%s AND p.team_id=%s AND p.active AND p.approval_status='approved'
+                        ORDER BY p.first_name,p.last_name""", (year,month,ACADEMY_ID,team["id"]))
+                    st.caption("Индивидуалните суми се запомнят за следващите месеци. За връщане към стандартната такса задайте същата сума като стандартната.")
+                    for player in players:
+                        c1,c2,c3=st.columns([1,4,2])
+                        use=c1.checkbox("Избери", True, key=f"fee_use_{team['id']}_{player['id']}_{year}_{month}", label_visibility="collapsed")
+                        c2.write(f"{player['first_name']} {player['last_name']}")
+                        if player.get("period_status") == "paid":
+                            c2.caption("🟢 Вече платена такса, няма да се презаписва")
+                        saved=player.get("custom_amount")
+                        starting = Decimal(saved) if saved is not None else standard
+                        # If this period already exists, show its amount for explicit editing.
+                        if player.get("period_amount") is not None:
+                            starting=Decimal(player["period_amount"])
+                        custom=c3.number_input("Индивидуална €", 0.0, 1000.0, float(starting), 0.01,
+                            key=f"fee_custom_{team['id']}_{player['id']}_{year}_{month}")
+                        selected[player["id"]]=(use,Decimal(str(custom)).quantize(Decimal("0.01")),player)
+                    reason=st.text_input("Основание за индивидуални корекции", placeholder="Отстъпка за второ дете или форсмажор", key="finance_reason")
+                # Preview and require explicit confirmation for batch writes.
+                total_players = sum(int(fetchone("SELECT COUNT(*) c FROM players WHERE academy_id=%s AND team_id=%s AND active AND approval_status='approved'", (ACADEMY_ID,t["id"]))["c"]) for t in target_teams) if all_teams else sum(1 for use,_,_ in selected.values() if use)
+                existing_count = fetchone("""SELECT COUNT(*) c FROM player_fees pf JOIN players p ON p.id=pf.player_id
+                    WHERE pf.academy_id=%s AND pf.fee_year=%s AND pf.fee_month=%s
+                    AND p.team_id=ANY(%s) AND p.active AND p.approval_status='approved'""",
+                    (ACADEMY_ID,year,month,[t["id"] for t in target_teams]))["c"]
+                st.info(f"Период: {month:02d}.{year} · {len(target_teams)} набора · {total_players} избрани деца. Вече има {existing_count} начисления за този период.")
+                confirm = st.checkbox("Потвърждавам начисляването за избрания период", key="finance_confirm_charge")
+                if st.button("💰 Начисли таксите", type="primary", use_container_width=True, disabled=not confirm or total_players==0):
+                    inserted=updated=skipped=0
+                    with db() as conn, conn.cursor() as cur:
+                        for t in target_teams:
+                            base = templates.get(t["id"], Decimal("35.00")) if all_teams else standard
+                            if not all_teams:
+                                cur.execute("""INSERT INTO fee_templates(academy_id,team_id,amount) VALUES(%s,%s,%s)
+                                    ON CONFLICT(academy_id,team_id) DO UPDATE SET amount=EXCLUDED.amount""", (ACADEMY_ID,t["id"],base))
+                            cur.execute("""SELECT p.id,fp.custom_amount,fp.reason FROM players p
+                                LEFT JOIN player_fee_preferences fp ON fp.academy_id=p.academy_id AND fp.player_id=p.id
+                                WHERE p.academy_id=%s AND p.team_id=%s AND p.active AND p.approval_status='approved'
+                                ORDER BY p.id""", (ACADEMY_ID,t["id"]))
+                            for pid,saved_custom,saved_reason in cur.fetchall():
+                                if not all_teams:
+                                    use,final,player = selected[pid]
+                                    if not use:
+                                        continue
+                                    if final != base:
+                                        reason_value = reason.strip() or player.get("reason") or "Индивидуална корекция"
+                                        cur.execute("""INSERT INTO player_fee_preferences(academy_id,player_id,custom_amount,reason)
+                                            VALUES(%s,%s,%s,%s) ON CONFLICT(academy_id,player_id)
+                                            DO UPDATE SET custom_amount=EXCLUDED.custom_amount,reason=EXCLUDED.reason,updated_at=NOW()""",
+                                            (ACADEMY_ID,pid,final,reason_value))
+                                    else:
+                                        reason_value = None
+                                        cur.execute("DELETE FROM player_fee_preferences WHERE academy_id=%s AND player_id=%s", (ACADEMY_ID,pid))
+                                else:
+                                    final=Decimal(saved_custom) if saved_custom is not None else base
+                                    reason_value=saved_reason if saved_custom is not None else None
+                                cur.execute("""INSERT INTO player_fees(academy_id,player_id,team_id,fee_year,fee_month,
+                                    standard_amount,final_amount,adjustment_reason,custom_status,due_date)
+                                    VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                                    ON CONFLICT(player_id,fee_year,fee_month) DO NOTHING RETURNING id""",
+                                    (ACADEMY_ID,pid,t["id"],year,month,base,final,reason_value,
+                                     "force_majeure" if final != base else None,date(year,month,28)))
+                                if cur.fetchone():
+                                    inserted+=1
+                                elif all_teams:
+                                    skipped+=1  # Bulk never overwrites existing invoices or payments.
+                                else:
+                                    cur.execute("""UPDATE player_fees SET standard_amount=%s,final_amount=%s,
+                                        adjustment_reason=%s,custom_status=%s
+                                        WHERE academy_id=%s AND player_id=%s AND fee_year=%s AND fee_month=%s
+                                        AND status<>'paid' AND COALESCE(confirmation_status,'unreported')='unreported'
+                                        RETURNING id""", (base,final,reason_value,"force_majeure" if final!=base else None,
+                                        ACADEMY_ID,pid,year,month))
+                                    if cur.fetchone(): updated+=1
+                                    else: skipped+=1
+                    set_flash(f"✅ Нови начисления: {inserted}. Обновени неплатени: {updated}. Пропуснати съществуващи/защитени: {skipped}.")
+                    st.rerun()
         elif fee_page == "Справка":
             payment_panel(user)
             st.divider()
