@@ -4095,7 +4095,7 @@ def admin_dyulgerov_panel(user):
         st.caption("Собственически и спортно-технически достъп през Admin профила, без отделен Coach или Specialist вход.")
     with photo_col:
         st.markdown(avatar_html(owner_profile.get("profile_image"),owner_profile.get("profile_image_mime"),92),unsafe_allow_html=True)
-    teams=fetchall("SELECT * FROM teams WHERE academy_id=%s AND active ORDER BY birth_year,name",(ACADEMY_ID,))
+    teams=teams_with_assigned_coach()
     if not teams: st.info("Няма активни набори."); return
     tmap={t["name"]:t for t in teams}; team=tmap[st.selectbox("Набор",list(tmap),key="dyulgerov_team")]
     view=st.radio("Меню",["Табло","🏃 Тренировъчен график","📅 Създаден график","⚽ Създаване МАЧ","⚽ Група за мача","Мачове","🏆 Резултати","🛍️ Екипировка / Аксесоари","📇 Деца и контакти","Съобщение"],horizontal=True,key="dyulgerov_view",label_visibility="collapsed")
@@ -4616,6 +4616,24 @@ def admin_panel(user):
                             key=f"fee_custom_{team['id']}_{player['id']}_{year}_{month}")
                         selected[player["id"]]=(use,Decimal(str(custom)).quantize(Decimal("0.01")),player)
                     reason=st.text_input("Основание за индивидуални корекции", placeholder="Отстъпка за второ дете или форсмажор", key="finance_reason")
+                    st.caption("Този бутон записва само индивидуалните настройки. Не начислява месечни задължения.")
+                    if st.button("✅ Потвърди индивидуалните такси", key=f"confirm_custom_fees_{team['id']}", use_container_width=True):
+                        changed=0
+                        with db() as conn, conn.cursor() as cur:
+                            for pid,(use,custom,player) in selected.items():
+                                if not use:
+                                    continue
+                                if custom == standard:
+                                    cur.execute("DELETE FROM player_fee_preferences WHERE academy_id=%s AND player_id=%s",(ACADEMY_ID,pid))
+                                else:
+                                    reason_value=reason.strip() or player.get("reason") or "Индивидуална корекция"
+                                    cur.execute("""INSERT INTO player_fee_preferences(academy_id,player_id,custom_amount,reason)
+                                        VALUES(%s,%s,%s,%s) ON CONFLICT(academy_id,player_id)
+                                        DO UPDATE SET custom_amount=EXCLUDED.custom_amount,reason=EXCLUDED.reason,updated_at=NOW()""",
+                                        (ACADEMY_ID,pid,custom,reason_value))
+                                changed+=1
+                        set_flash(f"✅ Индивидуалните настройки са потвърдени за {changed} деца. Не са начислени или променени месечни задължения.")
+                        st.rerun()
                 # Preview and require explicit confirmation for batch writes.
                 total_players = sum(int(fetchone("SELECT COUNT(*) c FROM players WHERE academy_id=%s AND team_id=%s AND active AND approval_status='approved'", (ACADEMY_ID,t["id"]))["c"]) for t in target_teams) if all_teams else sum(1 for use,_,_ in selected.values() if use)
                 existing_count = fetchone("""SELECT COUNT(*) c FROM player_fees pf JOIN players p ON p.id=pf.player_id
@@ -4638,21 +4656,12 @@ def admin_panel(user):
                                 ORDER BY p.id""", (ACADEMY_ID,t["id"]))
                             for pid,saved_custom,saved_reason in cur.fetchall():
                                 if not all_teams:
-                                    use,final,player = selected[pid]
+                                    use,_,player = selected[pid]
                                     if not use:
                                         continue
-                                    if final != base:
-                                        reason_value = reason.strip() or player.get("reason") or "Индивидуална корекция"
-                                        cur.execute("""INSERT INTO player_fee_preferences(academy_id,player_id,custom_amount,reason)
-                                            VALUES(%s,%s,%s,%s) ON CONFLICT(academy_id,player_id)
-                                            DO UPDATE SET custom_amount=EXCLUDED.custom_amount,reason=EXCLUDED.reason,updated_at=NOW()""",
-                                            (ACADEMY_ID,pid,final,reason_value))
-                                    else:
-                                        reason_value = None
-                                        cur.execute("DELETE FROM player_fee_preferences WHERE academy_id=%s AND player_id=%s", (ACADEMY_ID,pid))
-                                else:
-                                    final=Decimal(saved_custom) if saved_custom is not None else base
-                                    reason_value=saved_reason if saved_custom is not None else None
+                                # Billing reads confirmed preferences only, never unsaved UI values.
+                                final=Decimal(saved_custom) if saved_custom is not None else base
+                                reason_value=saved_reason if saved_custom is not None else None
                                 cur.execute("""INSERT INTO player_fees(academy_id,player_id,team_id,fee_year,fee_month,
                                     standard_amount,final_amount,adjustment_reason,custom_status,due_date)
                                     VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
