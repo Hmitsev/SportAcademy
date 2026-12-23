@@ -974,6 +974,9 @@ except (psycopg2.OperationalError, psycopg2.InterfaceError):
 # the Render web instance is alive; also catches newly approved players.
 def charge_current_month():
     today = datetime.now(ZoneInfo("Europe/Sofia")).date()
+    # First automatic billing period is January 2027. Never backfill 2026.
+    if today < date(2027, 1, 1):
+        return
     with db() as conn, conn.cursor() as cur:
         # Serialize competing workers and protect all existing charges/payments.
         cur.execute("SELECT pg_advisory_xact_lock(%s)", (74122601,))
