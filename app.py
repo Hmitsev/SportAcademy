@@ -2623,6 +2623,17 @@ def register_parent():
                 for cf,cl,bd,image_bytes,image_mime in children:
                     cur.execute("INSERT INTO players(academy_id,first_name,last_name,birth_date,profile_image,profile_image_mime) VALUES(%s,%s,%s,%s,%s,%s) RETURNING id",(ACADEMY_ID,cf.strip(),cl.strip(),bd,image_bytes,image_mime));player=cur.fetchone()
                     cur.execute("INSERT INTO parent_players(academy_id,parent_user_id,player_id) VALUES(%s,%s,%s)",(ACADEMY_ID,parent['id'],player['id']))
+            # Notify admins only after the registration transaction has committed.
+            # A push failure must never make a successful registration appear failed.
+            try:
+                notify_admins(
+                    "parent_registration",
+                    "Нова регистрация на родител",
+                    f"{first.strip()} {last.strip()} · {len(children)} деца очакват одобрение.",
+                )
+            except Exception:
+                import logging
+                logging.exception("Failed to notify admins about new parent registration")
             st.success("Регистрацията е изпратена. Администраторът трябва да одобри профила и да свърже децата с група.")
         except Exception:st.error("Имейлът вече е използван или данните са невалидни.")
 def login():
