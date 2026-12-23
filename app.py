@@ -1022,6 +1022,32 @@ def start_monthly_fee_worker():
     worker.start()
     return worker
 
+# One-time cleanup of December 2026 unreported, unpaid fee obligations.
+# Paid or payment-reported records are deliberately preserved for audit.
+def remove_unpaid_december_2026_fees_once():
+    migration_key = "remove_unreported_december_2026_fees_v1"
+    with db() as conn, conn.cursor() as cur:
+        cur.execute("""CREATE TABLE IF NOT EXISTS app_migrations (
+            migration_key TEXT PRIMARY KEY,
+            applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""")
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (migration_key,))
+        cur.execute("SELECT 1 FROM app_migrations WHERE migration_key=%s", (migration_key,))
+        if cur.fetchone():
+            return
+        cur.execute("""DELETE FROM player_fees
+            WHERE academy_id=%s AND fee_year=2026 AND fee_month=12
+              AND status <> 'paid'
+              AND COALESCE(confirmation_status,'unreported')='unreported'
+              AND paid_at IS NULL AND parent_reported_at IS NULL""", (ACADEMY_ID,))
+        cur.execute("INSERT INTO app_migrations(migration_key) VALUES(%s)", (migration_key,))
+
+# Do not silently erase already paid or payment-reported financial records.
+try:
+    _retry_db_call(remove_unpaid_december_2026_fees_once, attempts=3)
+except (psycopg2.OperationalError, psycopg2.InterfaceError):
+    import logging
+    logging.getLogger("academy.monthly_fees").exception("December cleanup could not complete")
+
 # The worker starts only after schema initialization and migrations.
 start_monthly_fee_worker()
 
