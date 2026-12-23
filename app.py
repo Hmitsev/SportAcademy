@@ -1,6 +1,7 @@
 import os
 import io
 import base64
+from functools import lru_cache
 import hashlib
 import secrets
 import time
@@ -223,7 +224,9 @@ def execute(q, p=(), returning=False):
 def hash_password(value):
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
+@lru_cache(maxsize=8)
 def image_data(path):
+    # Static assets are encoded once per worker instead of on every Streamlit rerun.
     if not path.exists(): return ""
     mime = "image/jpeg"
     return f"data:{mime};base64," + base64.b64encode(path.read_bytes()).decode()
@@ -1446,7 +1449,8 @@ def deactivate_subscriptions_from_old_vapid_key():
     old=fetchone("SELECT public_key_fingerprint FROM push_config_state WHERE academy_id=%s",(ACADEMY_ID,))
     if old and old.get("public_key_fingerprint")!=current:
         execute("UPDATE push_subscriptions SET active=FALSE,updated_at=NOW() WHERE academy_id=%s AND active",(ACADEMY_ID,))
-    execute("""INSERT INTO push_config_state(academy_id,public_key_fingerprint,updated_at) VALUES(%s,%s,NOW()) ON CONFLICT(academy_id) DO UPDATE SET public_key_fingerprint=EXCLUDED.public_key_fingerprint,updated_at=NOW()""",(ACADEMY_ID,current))
+    if not old or old.get("public_key_fingerprint") != current:
+        execute("""INSERT INTO push_config_state(academy_id,public_key_fingerprint,updated_at) VALUES(%s,%s,NOW()) ON CONFLICT(academy_id) DO UPDATE SET public_key_fingerprint=EXCLUDED.public_key_fingerprint,updated_at=NOW()""",(ACADEMY_ID,current))
 
 deactivate_subscriptions_from_old_vapid_key()
 
@@ -2472,7 +2476,20 @@ def direct_profile_crop(photo,index):
     raw=photo.getvalue()
     if len(raw)>8*1024*1024:
         st.error("Снимката е прекалено голяма. Максимум 8 MB.");return None,None
-    source="data:"+(photo.type or "image/jpeg")+";base64,"+base64.b64encode(raw).decode("ascii")
+    # Downsize only the temporary browser crop preview. The final saved crop
+    # remains 600x600 JPEG; registration fields and database writes are unchanged.
+    try:
+        with Image.open(io.BytesIO(raw)) as original:
+            if original.width * original.height > 24000000:
+                st.error("Снимката е с прекалено висока резолюция.");return None,None
+            original=ImageOps.exif_transpose(original)
+            original.thumbnail((1600,1600),Image.Resampling.LANCZOS)
+            preview=io.BytesIO()
+            original.convert("RGB").save(preview,format="JPEG",quality=82,optimize=True)
+            preview_bytes=preview.getvalue()
+    except Exception:
+        st.error("Файлът не може да бъде обработен като снимка.");return None,None
+    source="data:image/jpeg;base64,"+base64.b64encode(preview_bytes).decode("ascii")
     key=f"direct_photo_crop_{index}_{hashlib.sha256(raw).hexdigest()[:12]}"
     result=PROFILE_CROP_COMPONENT(data={"image":source},default={"cropped":"","savedAt":None},key=key,on_cropped_change=lambda:None,on_savedAt_change=lambda:None,height=500)
     state=st.session_state.get(key,{}) or {}
@@ -2560,8 +2577,8 @@ def parent_lions_banner():
     if not lion_path.exists():
         st.warning("Липсва файлът Designer (7).jpg в основната папка на проекта.")
         return
-    # PNG се зарежда при runtime. Така app.py остава малък и GitHub го показва нормално.
-    lion_src = "data:image/png;base64," + base64.b64encode(lion_path.read_bytes()).decode("ascii")
+    # Reuse the encoded static banner between sessions and reruns.
+    lion_src = image_data(lion_path)
     html="""
     <div class="lions-parent-banner">
       <div class="lions-pitch-left"></div><div class="lions-pitch-right"></div>
