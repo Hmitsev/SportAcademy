@@ -1,7 +1,9 @@
 import os
 import io
 import base64
+import threading
 from functools import lru_cache
+from zoneinfo import ZoneInfo
 import hashlib
 import secrets
 import time
@@ -226,7 +228,6 @@ def hash_password(value):
 
 @lru_cache(maxsize=8)
 def image_data(path):
-    # Static assets are encoded once per worker instead of on every Streamlit rerun.
     if not path.exists(): return ""
     mime = "image/jpeg"
     return f"data:{mime};base64," + base64.b64encode(path.read_bytes()).decode()
@@ -968,6 +969,58 @@ try:
     _retry_db_call(run_one_time_team_2017_clean_reset, attempts=3)
 except (psycopg2.OperationalError, psycopg2.InterfaceError):
     pass
+
+# Automatic monthly charges. Runs independently of user page visits while
+# the Render web instance is alive; also catches newly approved players.
+def charge_current_month():
+    today = datetime.now(ZoneInfo("Europe/Sofia")).date()
+    with db() as conn, conn.cursor() as cur:
+        # Serialize competing workers and protect all existing charges/payments.
+        cur.execute("SELECT pg_advisory_xact_lock(%s)", (74122601,))
+        cur.execute("""CREATE TABLE IF NOT EXISTS player_fee_preferences (
+            academy_id BIGINT NOT NULL REFERENCES academies(id) ON DELETE CASCADE,
+            player_id BIGINT NOT NULL REFERENCES players(id) ON DELETE CASCADE,
+            custom_amount NUMERIC(12,2) CHECK(custom_amount >= 0),
+            reason TEXT, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY(academy_id,player_id))""")
+        cur.execute("""INSERT INTO player_fees
+            (academy_id,player_id,team_id,fee_year,fee_month,
+             standard_amount,final_amount,adjustment_reason,custom_status,due_date)
+            SELECT p.academy_id,p.id,p.team_id,%s,%s,
+                   COALESCE(ft.amount,a.default_fee,35.00),
+                   COALESCE(fp.custom_amount,ft.amount,a.default_fee,35.00),
+                   CASE WHEN fp.custom_amount IS NOT NULL THEN fp.reason ELSE NULL END,
+                   CASE WHEN fp.custom_amount IS NOT NULL
+                          AND fp.custom_amount <> COALESCE(ft.amount,a.default_fee,35.00)
+                        THEN 'force_majeure' ELSE NULL END,
+                   make_date(%s,%s,28)
+            FROM players p
+            JOIN academies a ON a.id=p.academy_id
+            LEFT JOIN fee_templates ft ON ft.academy_id=p.academy_id AND ft.team_id=p.team_id
+            LEFT JOIN player_fee_preferences fp ON fp.academy_id=p.academy_id AND fp.player_id=p.id
+            WHERE p.academy_id=%s AND p.active AND p.approval_status='approved'
+              AND p.team_id IS NOT NULL
+            ON CONFLICT (player_id,fee_year,fee_month) DO NOTHING""",
+            (today.year,today.month,today.year,today.month,ACADEMY_ID))
+
+def _monthly_fee_loop():
+    while True:
+        try:
+            charge_current_month()
+        except Exception as exc:
+            # Never terminate the web app because a background charge failed.
+            import logging
+            logging.getLogger("academy.monthly_fees").exception("Monthly charge check failed: %s",exc)
+        time.sleep(300)
+
+@st.cache_resource(show_spinner=False)
+def start_monthly_fee_worker():
+    worker=threading.Thread(target=_monthly_fee_loop,name="academy-monthly-fees",daemon=True)
+    worker.start()
+    return worker
+
+# The worker starts only after schema initialization and migrations.
+start_monthly_fee_worker()
 
 def apply_style():
     bg = image_data(ASSETS["background"])
@@ -1799,7 +1852,7 @@ def confirm_fee_payment(fee_id,user_id,method=None,payment_date=None):
 
 
 def payment_panel(user,team_ids=None,fixed_team_id=None):
-    teams=fetchall("SELECT * FROM teams WHERE academy_id=%s AND active ORDER BY birth_year",(ACADEMY_ID,))
+    teams=teams_with_assigned_coach()
     teams=[t for t in teams if team_ids is None or t["id"] in team_ids]
     if not teams: st.info("Няма набори."); return
     team_map={t["name"]:t for t in teams}
@@ -2476,8 +2529,7 @@ def direct_profile_crop(photo,index):
     raw=photo.getvalue()
     if len(raw)>8*1024*1024:
         st.error("Снимката е прекалено голяма. Максимум 8 MB.");return None,None
-    # Downsize only the temporary browser crop preview. The final saved crop
-    # remains 600x600 JPEG; registration fields and database writes are unchanged.
+    # Reduce image bytes sent to the interactive crop component.
     try:
         with Image.open(io.BytesIO(raw)) as original:
             if original.width * original.height > 24000000:
@@ -2577,7 +2629,7 @@ def parent_lions_banner():
     if not lion_path.exists():
         st.warning("Липсва файлът Designer (7).jpg в основната папка на проекта.")
         return
-    # Reuse the encoded static banner between sessions and reruns.
+    # PNG се зарежда при runtime. Така app.py остава малък и GitHub го показва нормално.
     lion_src = image_data(lion_path)
     html="""
     <div class="lions-parent-banner">
@@ -3399,6 +3451,26 @@ def parent_panel(user):
                     set_flash("✅ Обратната връзка е изпратена само към треньора."); st.rerun()
     else:
         st.subheader("👤 Настройки")
+        st.markdown("### 📷 Смяна на профилната снимка на детето")
+        st.caption(f"Избрано дете: {child['first_name']} {child['last_name']}")
+        st.markdown(avatar_html(child.get("profile_image"),child.get("profile_image_mime"),100),unsafe_allow_html=True)
+        replacement_photo=st.file_uploader(
+            "Избери нова снимка",type=["jpg","jpeg","png","webp"],
+            key=f"parent_replace_photo_{child['id']}")
+        if replacement_photo:
+            replacement_bytes,replacement_mime=direct_profile_crop(replacement_photo,f"replace_{child['id']}")
+            if replacement_bytes:
+                if st.button("💾 Запази новата снимка",key=f"parent_save_photo_{child['id']}",type="primary",use_container_width=True):
+                    execute("""UPDATE players SET profile_image=%s,profile_image_mime=%s
+                        WHERE id=%s AND academy_id=%s AND EXISTS
+                        (SELECT 1 FROM parent_players pp WHERE pp.player_id=players.id
+                         AND pp.parent_user_id=%s AND pp.academy_id=players.academy_id)""",
+                        (replacement_bytes,replacement_mime,child['id'],ACADEMY_ID,user['id']))
+                    set_flash("✅ Профилната снимка на детето е обновена.")
+                    st.rerun()
+            else:
+                st.info("Нагласи снимката в кръга и натисни „Използвай този кадър“.")
+        st.divider()
         st.markdown("### 🔑 Смяна на паролата")
         st.caption("Ако Admin Ви е дал временна парола, влезте с нея и задайте тук нова лична парола.")
         with st.form("parent_change_password", clear_on_submit=True):
@@ -3997,8 +4069,11 @@ def admin_dyulgerov_panel(user):
     teams=fetchall("SELECT * FROM teams WHERE academy_id=%s AND active ORDER BY birth_year,name",(ACADEMY_ID,))
     if not teams: st.info("Няма активни набори."); return
     tmap={t["name"]:t for t in teams}; team=tmap[st.selectbox("Набор",list(tmap),key="dyulgerov_team")]
-    view=st.radio("Меню",["Табло","🏃 Тренировъчен график","📅 Създаден график","⚽ Създаване МАЧ","⚽ Група за мача","Мачове","🏆 Резултати","🛍️ Екипировка / Аксесоари","Съобщение"],horizontal=True,key="dyulgerov_view",label_visibility="collapsed")
-    if view=="Табло":
+    view=st.radio("Меню",["Табло","🏃 Тренировъчен график","📅 Създаден график","⚽ Създаване МАЧ","⚽ Група за мача","Мачове","🏆 Резултати","🛍️ Екипировка / Аксесоари","📇 Деца и контакти","Съобщение"],horizontal=True,key="dyulgerov_view",label_visibility="collapsed")
+    if view=="📇 Деца и контакти":
+        st.subheader("📇 Информация и контакти за децата")
+        render_child_contact_cards(team["id"])
+    elif view=="Табло":
         render_all_academy_birthday_banners()
         players=fetchone("SELECT COUNT(*) c FROM players WHERE academy_id=%s AND team_id=%s AND active AND approval_status='approved'",(ACADEMY_ID,team["id"]))["c"]
         upcoming=fetchone("SELECT COUNT(*) c FROM events WHERE academy_id=%s AND team_id=%s AND starts_at>=NOW() AND status<>'cancelled'",(ACADEMY_ID,team["id"]))["c"]
