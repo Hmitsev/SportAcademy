@@ -4200,13 +4200,9 @@ def admin_panel(user):
                 st.info("Няма активни набори.")
 
     elif sec == "РЕГИСТРАЦИЯ":
-        registration_teams=fetchall("SELECT id,name FROM teams WHERE academy_id=%s AND active ORDER BY birth_year,name",(ACADEMY_ID,))
-        registration_options={"Всички набори":None,**{t['name']:t['id'] for t in registration_teams}}
-        registration_team_label=st.selectbox("Покажи регистрации за набор",list(registration_options),key="admin_registration_team_filter")
-        registration_team_id=registration_options[registration_team_label]
         pending, archive = st.tabs(["🔴 Очакващи", "🟢 Архив потвърдени"])
         with pending:
-            rows = fetchall("""SELECT DISTINCT u.* FROM users u LEFT JOIN parent_players pp ON pp.parent_user_id=u.id LEFT JOIN players p ON p.id=pp.player_id WHERE u.academy_id=%s AND u.role='parent' AND u.account_status='pending' AND (%s IS NULL OR p.team_id=%s) ORDER BY u.created_at""", (ACADEMY_ID,registration_team_id,registration_team_id))
+            rows = fetchall("""SELECT DISTINCT u.* FROM users u LEFT JOIN parent_players pp ON pp.parent_user_id=u.id LEFT JOIN players p ON p.id=pp.player_id WHERE u.academy_id=%s AND u.role='parent' AND u.account_status='pending' ORDER BY u.created_at""", (ACADEMY_ID,))
             if not rows: st.info("Няма чакащи регистрации.")
             for r in rows:
                 c1, c2, c3 = st.columns([5, 1, 1])
@@ -4219,7 +4215,7 @@ def admin_panel(user):
                 if c3.button("Откажи", key=f"ar{r['id']}"):
                     execute("UPDATE users SET account_status='rejected' WHERE id=%s AND academy_id=%s", (r["id"], ACADEMY_ID)); st.rerun()
         with archive:
-            rows = fetchall("""SELECT DISTINCT u.* FROM users u LEFT JOIN parent_players pp ON pp.parent_user_id=u.id LEFT JOIN players p ON p.id=pp.player_id WHERE u.academy_id=%s AND u.role='parent' AND u.account_status='approved' AND (%s IS NULL OR p.team_id=%s) ORDER BY u.created_at DESC""", (ACADEMY_ID,registration_team_id,registration_team_id))
+            rows = fetchall("""SELECT DISTINCT u.* FROM users u LEFT JOIN parent_players pp ON pp.parent_user_id=u.id LEFT JOIN players p ON p.id=pp.player_id WHERE u.academy_id=%s AND u.role='parent' AND u.account_status='approved' ORDER BY u.created_at DESC""", (ACADEMY_ID,))
             if not rows: st.info("Архивът е празен.")
             for r in rows:
                 with st.expander(f"🟢 Родител: {r['first_name']} {r['last_name']} · {r['email']} · {r.get('phone') or 'Без телефон'}"):
@@ -4264,7 +4260,7 @@ def admin_panel(user):
         teams = fetchall("""SELECT t.*,COALESCE(STRING_AGG(c.display_name, ', ' ORDER BY c.display_name),'Без треньор') display_name
             FROM teams t LEFT JOIN coach_teams ct ON ct.team_id=t.id AND ct.academy_id=t.academy_id
             LEFT JOIN coaches c ON c.id=ct.coach_id AND c.active
-            WHERE t.academy_id=%s AND t.active GROUP BY t.id ORDER BY t.birth_year""",(ACADEMY_ID,))
+            WHERE t.academy_id=%s AND t.active AND EXISTS (SELECT 1 FROM coach_teams ct2 JOIN coaches c2 ON c2.id=ct2.coach_id AND c2.academy_id=t.academy_id AND c2.active WHERE ct2.team_id=t.id AND ct2.academy_id=t.academy_id) GROUP BY t.id ORDER BY t.birth_year""",(ACADEMY_ID,))
         tmap = {f"{t['name']} · {t.get('display_name') or 'Без треньор'}": t for t in teams}
         pending_tab, archive_tab = st.tabs(["🔴 Очакващи деца", "🟢 Архив потвърдени"])
         with pending_tab:
